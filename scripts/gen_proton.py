@@ -11,47 +11,6 @@ from proton.session import Session
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.hazmat.primitives import serialization
 
-# 只挑这些国家的落地，够用且不会让配置爆炸
-# WANT = {"JP": "日本", "SG": "新加坡", "US": "美国", "NL": "荷兰",
-#        "CH": "瑞士", "CA": "加拿大", "PL": "波兰", "RO": "罗马尼亚",
-#        "NO": "挪威", "MX": "墨西哥"}
-# PER_COUNTRY = 3     # 每国取几台
-    # 服务器列表：只要免费的，且负载 < 90%
-    MAX_LOAD = 90
-    lg = await s.async_api_request("/vpn/logicals")
-    free = [
-        x for x in lg["LogicalServers"]
-        if x.get("Tier") == 0 and x.get("Load", 100) < MAX_LOAD
-    ]
-
-    # 按负载从低到高排序（也可以按 Score）
-    free.sort(key=lambda x: x.get("Load", 100))
-
-    picked, by_cc = [], {}
-    for srv in free:
-        phys = (srv.get("Servers") or [{}])[0]
-        pub = phys.get("X25519PublicKey")
-        ip = phys.get("EntryIP")
-        if not (pub and ip):
-            continue
-        cc = srv["ExitCountry"]
-        by_cc[cc] = by_cc.get(cc, 0) + 1
-        load = srv.get("Load", 0)
-        name = srv.get("Name") or f"{cc}-{by_cc[cc]}"
-        picked.append({
-            "name": f"{name}",          # 用官方名称，如 NL#12
-            "cc": cc,
-            "ip": ip,
-            "port": 51820,
-            "pub": pub,
-            # 可选：把负载也写进去，方便以后排查
-            # "load": load,
-        })
-
-    print(f"选中 {len(picked)} 台（负载 < {MAX_LOAD}%），覆盖 {len(by_cc)} 国: "
-          + " ".join(f"{c}x{n}" for c, n in sorted(by_cc.items())))
-
-
 
 def ed25519_to_wg(raw_sk: bytes) -> str:
     """Proton 的 wg 私钥是从 Ed25519 私钥推的：SHA512 前 32 字节 + clamp。"""
@@ -65,7 +24,7 @@ def ed25519_to_wg(raw_sk: bytes) -> str:
 async def main():
     outdir = sys.argv[1] if len(sys.argv) > 1 else "dist"
     s = Session(appversion="linux-vpn-gui@6.1.2+x86-64",
-            user_agent="ProtonVPN/6.1.2 (Linux; Ubuntu/24.04)")
+                user_agent="ProtonVPN/6.1.2 (Linux; Ubuntu/24.04)")
 
     if not await s.async_authenticate(os.environ["PROTON_USER"],
                                       os.environ["PROTON_PASS"]):
@@ -92,27 +51,34 @@ async def main():
     print(f"证书到期 {time.strftime('%F %T', time.gmtime(exp))} UTC "
           f"（{(exp - time.time()) / 86400:.1f} 天）")
 
-    # 服务器列表，只要免费的
+    # 服务器列表：免费 + 负载 < 90%，不限制国家/数量
+    MAX_LOAD = 90
     lg = await s.async_api_request("/vpn/logicals")
-    free = [x for x in lg["LogicalServers"] if x.get("Tier") == 0]
+    free = [
+        x for x in lg["LogicalServers"]
+        if x.get("Tier") == 0 and x.get("Load", 100) < MAX_LOAD
+    ]
+    free.sort(key=lambda x: x.get("Load", 100))
 
     picked, by_cc = [], {}
-    for srv in sorted(free, key=lambda x: x.get("Score", 99)):
-        cc = srv["ExitCountry"]
-        if cc not in WANT or by_cc.get(cc, 0) >= PER_COUNTRY:
-            continue
+    for srv in free:
         phys = (srv.get("Servers") or [{}])[0]
         pub = phys.get("X25519PublicKey")
         ip = phys.get("EntryIP")
         if not (pub and ip):
             continue
+        cc = srv["ExitCountry"]
         by_cc[cc] = by_cc.get(cc, 0) + 1
+        name = srv.get("Name") or f"{cc}-{by_cc[cc]}"
         picked.append({
-            "name": f"{WANT[cc]}{by_cc[cc]}",
-            "cc": cc, "ip": ip, "port": 51820, "pub": pub,
+            "name": name,
+            "cc": cc,
+            "ip": ip,
+            "port": 51820,
+            "pub": pub,
         })
 
-    print(f"选中 {len(picked)} 台，覆盖 {len(by_cc)} 国: "
+    print(f"选中 {len(picked)} 台（负载 < {MAX_LOAD}%），覆盖 {len(by_cc)} 国: "
           + " ".join(f"{c}x{n}" for c, n in sorted(by_cc.items())))
 
     payload = {
