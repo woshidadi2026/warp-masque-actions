@@ -11,6 +11,8 @@ const PORTS = [443, 500, 1701, 4500, 4443, 8443, 8095];
 // CF 没有 A 记录指向 MASQUE 段，官方域名只能用在 SNI 上
 const OFFICIAL_SNI = "zt-masque.cloudflareclient.com";
 const SNI_NODE = ["162.159.198.1", 443];
+// 默认 SNI：比官方 masque 域名更不容易被按域名拦截
+const DEFAULT_SNI = "speed.cloudflare.com";
 
 const RS = "https://raw.githubusercontent.com";
 const RULESETS = [
@@ -51,43 +53,69 @@ function entryName(ip, port) {
   return `${ip.split(".").slice(2).join(".")}-${port}`;
 }
 
-function masqueNode(name, ip, port, priv, pub, v4, v6, sni) {
+/**
+ * 生成单个 MASQUE 节点。
+ * - 每个节点都写 sni（可配置）
+ * - 只走 QUIC/H3（不写 network: h2）
+ * - 开启 BBR（外层 bbr + aggressive，内层 bbr3）
+ */
+function masqueNode(name, ip, port, priv, pub, v4, v6, sni, transport = {}) {
   // 裸 IPv6 含冒号，YAML 里必须加引号否则被当成映射
   const srv = ip.includes(":") ? `"${ip}"` : ip;
-  const extra = sni ? `\n    sni: ${sni}` : "";
+  const useSni = (sni && String(sni).trim()) || DEFAULT_SNI;
+  const cc = transport.cc || "bbr3";
+  const outerCc = transport.outerCc || "bbr";
+  const bbrProfile = transport.bbrProfile || "aggressive";
+
+  let outer = "";
+  if (outerCc) {
+    outer = `\n    congestion-controller: ${outerCc}`;
+    if (outerCc === "bbr") {
+      outer += `\n    bbr-profile: ${bbrProfile}`;
+    }
+  }
+
   return `  - name: ${name}
     type: masque
     server: ${srv}
-    port: ${port}${extra}
+    port: ${port}
+    sni: ${useSni}
     private-key: ${priv}
     public-key: ${pub}
     ip: ${v4}
     ipv6: ${v6}
     mtu: 1280
     udp: true
+    ip-stack:
+      mode: auto
+      congestion-controller: ${cc}${outer}
     remote-dns-resolve: true
     dns: [1.1.1.1, 2606:4700:4700::1111]`;
 }
 
-/** 生成全部 MASQUE 接入点。两种配置都用这批。 */
-function buildEntries(warp) {
+/** 生成全部 MASQUE 接入点。sni / transport 来自管理页设置。 */
+function buildEntries(warp, sni = DEFAULT_SNI, transport = {}) {
   const { privateKey: priv, peerPublicKey: pub, ipv4: v4, ipv6: v6 } = warp;
   const entries = [], proxies = [];
   // v4Entries 单独留一份：做 dialer-proxy 目标时只能用 IPv4，
   // 否则纯 IPv4 的机器上会直接 "network is unreachable"。
   const v4Entries = [];
+  const useSni = (sni && String(sni).trim()) || DEFAULT_SNI;
+
   for (const ip of [...V4, ...V6]) {
     for (const port of PORTS) {
       const n = entryName(ip, port);
       entries.push(n);
       if (!ip.includes(":")) v4Entries.push(n);
-      proxies.push(masqueNode(n, ip, port, priv, pub, v4, v6));
+      proxies.push(masqueNode(n, ip, port, priv, pub, v4, v6, useSni, transport));
     }
   }
   entries.push("官方域名");
-  v4Entries.push("官方域名");   // 官方域名节点本身连的是 IPv4
-  proxies.push(masqueNode("官方域名", SNI_NODE[0], SNI_NODE[1],
-                          priv, pub, v4, v6, OFFICIAL_SNI));
+  v4Entries.push("官方域名"); // 官方域名节点本身连的是 IPv4
+  // 统一使用可配置 SNI（不再单独写官方 zt-masque，避免被拦）
+  proxies.push(
+    masqueNode("官方域名", SNI_NODE[0], SNI_NODE[1], priv, pub, v4, v6, useSni, transport)
+  );
   return { entries, proxies, v4Entries };
 }
 
@@ -314,8 +342,14 @@ ${p(picks)}
       - ♻️ 自动选择`;
 }
 
-export function buildConfig(warp, opera, proton, wind) {
-  const { entries, proxies, v4Entries } = buildEntries(warp);
+export function buildConfig(warp, opera, proton, wind, settings = {}) {
+  const sni = (settings.sni && String(settings.sni).trim()) || DEFAULT_SNI;
+  const transport = {
+    cc: settings.cc || "bbr3",
+    outerCc: settings.outerCc || "bbr",
+    bbrProfile: settings.bbrProfile || "aggressive",
+  };
+  const { entries, proxies, v4Entries } = buildEntries(warp, sni, transport);
 
   // 笛卡尔积：任一接入点或任一落地失效，其他组合仍可用
   const byLoc = {};
@@ -432,6 +466,7 @@ ${q(tags)}`).join("\n\n");
 #
 # 需要 mihomo Alpha 分支：稳定版没有 masque outbound，也不认 dialer-proxy。
 # private-key 等同 WARP 账号凭据，别外传。
+# MASQUE：仅 QUIC/H3，SNI=${sni}，BBR aggressive。
 
 ${head(true)}
 
