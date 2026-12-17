@@ -56,7 +56,15 @@ const notFound = () => new Response("Not Found", { status: 404 });
 
 async function getSettings(env) {
   const s = (await env.KV.get(K_SET, "json")) || {};
-  return { subPath: s.subPath || DEFAULT_SUB };
+  return {
+    subPath: s.subPath || DEFAULT_SUB,
+    // MASQUE 节点 SNI（每个节点都会写入）
+    sni: (s.sni && String(s.sni).trim()) || "speed.cloudflare.com",
+    // 拥塞控制：内层 / 外层 / BBR 档位
+    cc: s.cc || "bbr3",
+    outerCc: s.outerCc || "bbr",
+    bbrProfile: s.bbrProfile || "aggressive",
+  };
 }
 
 /** 拿 WARP 设备信息，KV 里有就复用，没有才注册。 */
@@ -103,8 +111,9 @@ async function rebuild(env, { forceWarp = false } = {}) {
   } catch (e) {
     windErr = e.message;
   }
+  const settings = await getSettings(env);
   const { yaml, entries, landings, combos, proton: pn, wind: wn } =
-    buildConfig(warp, opera, proton, wind);
+    buildConfig(warp, opera, proton, wind, settings);
 
   const now = Date.now();
   const state = {
@@ -335,7 +344,7 @@ export default {
         try { windUsage = await fetchSession(wa); } catch { windUsage = null; }
       }
       return html(renderUI(state, url.host, subPath, token, cred,
-                           pushToken, protonCred, windUsage));
+                           pushToken, protonCred, windUsage, settings));
     }
 
     // ---- 以下都要登录。未登录一律 404，不用 401 ----
@@ -361,6 +370,36 @@ export default {
         await rebuild(env);
       } catch { /* 重建失败不影响清除本身 */ }
       return json({ ok: true, msg: "Proton 凭据已清除" });
+    }
+
+    // 保存 MASQUE SNI，并立即重建订阅
+    if (path === "/api/sni" && req.method === "POST") {
+      const body = await req.json().catch(() => ({}));
+      let sni = String(body.sni || "").trim().toLowerCase();
+      // 只允许域名形态，防止乱写
+      if (!sni || !/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(\.[a-z]{2,})+$/i.test(sni)) {
+        return json({
+          ok: false,
+          error: "SNI 格式不对，请填域名，例如 speed.cloudflare.com",
+        }, 400);
+      }
+      if (sni.length > 253) {
+        return json({ ok: false, error: "SNI 过长" }, 400);
+      }
+      const next = { ...settings, sni };
+      await env.KV.put(K_SET, JSON.stringify(next));
+      try {
+        const st = await rebuild(env);
+        return json({
+          ok: true,
+          msg: `SNI 已改为 ${sni}，订阅已重建（${st.stats.combos} 个组合）`,
+        });
+      } catch (e) {
+        return json({
+          ok: true,
+          msg: `SNI 已保存为 ${sni}，但重建失败：${e.message}（下次刷新订阅时会用上）`,
+        });
+      }
     }
 
     // 改订阅路径
