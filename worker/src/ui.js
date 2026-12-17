@@ -197,7 +197,7 @@ async function go(e){
 </body></html>`;
 }
 
-export function renderUI(state, host, sp, token, cred, pushToken, protonCred, windUsage) {
+export function renderUI(state, host, sp, token, cred, pushToken, protonCred, windUsage, settings) {
   const s = state || {};
   const warp = s.warp || {};
   const stat = s.stats || {};
@@ -220,6 +220,7 @@ export function renderUI(state, host, sp, token, cred, pushToken, protonCred, wi
   const windUsageTxt = windUsage && windUsage.max
     ? `${gb(windUsage.used)} / ${gb(windUsage.max)}（${windPct}%）` : null;
   const pLeft = pExp ? Math.floor((pExp.getTime() - Date.now()) / 86400000) : null;
+  const curSni = (settings && settings.sni) || "speed.cloudflare.com";
 
   const row = (k, v, cls = "") =>
     `<div class="row"><span class="k">${k}</span><span class="v ${cls}">${v}</span></div>`;
@@ -365,6 +366,27 @@ export function renderUI(state, host, sp, token, cred, pushToken, protonCred, wi
     </div>
 
     <div class="sec">
+      <div class="sec-t">MASQUE SNI</div>
+      <div class="sub">
+        <input id="sni" value="${curSni}" spellcheck="false"
+               placeholder="speed.cloudflare.com">
+        <button onclick="setSni()">保存并重建</button>
+      </div>
+      <div class="sub" style="margin-top:8px;gap:6px">
+        <button type="button" onclick="document.getElementById('sni').value='speed.cloudflare.com'">speed.cloudflare.com</button>
+        <button type="button" onclick="document.getElementById('sni').value='www.cloudflare.com'">www.cloudflare.com</button>
+        <button type="button" onclick="document.getElementById('sni').value='cloudflare.com'">cloudflare.com</button>
+      </div>
+      <div class="note">
+        每个 MASQUE 节点都会写入此 SNI（默认 <b>speed.cloudflare.com</b>）。<br>
+        官方 <code>zt-masque.cloudflareclient.com</code> / <code>consumer-masque.cloudflareclient.com</code>
+        在部分网络会被按域名拦截，导致全部超时。<br>
+        保存后会立刻重建订阅；客户端需刷新订阅才能拿到新配置。<br>
+        当前固定：<b>仅 QUIC/H3</b> + <b>BBR aggressive</b>（无需再勾选）。
+      </div>
+    </div>
+
+    <div class="sec">
       <div class="sec-t">Proton 落地</div>
       ${protonCred ? `
       <div class="row"><span class="k">状态</span><span class="v ok">已配置 ${
@@ -492,6 +514,11 @@ function setPath(id){
   const v=document.getElementById(id||'sp').value.trim();
   if(!v){say('路径不能为空','var(--red)');return;}
   post('/api/sub-path',{path:v},'已保存');
+}
+function setSni(){
+  const v=document.getElementById('sni').value.trim();
+  if(!v){say('SNI 不能为空','var(--red)');return;}
+  post('/api/sni',{sni:v},'SNI 已保存');
 }
 function setPw(){
   const c0=document.getElementById('c0').value;
